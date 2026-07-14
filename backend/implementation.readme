@@ -1,0 +1,171 @@
+# Developer Interview Guide: Project Implementation & Architecture
+
+This guide explains the architecture, design choices, codebase structure, and detailed flow of each API in this Node.js & MongoDB application. It is designed to prepare you for technical interview questions.
+
+---
+
+## 1. High-Level Architecture & Design Decisions
+
+When describing this project in an interview, present it as a **production-ready RESTful API built on the MERN stack (specifically Node.js, Express, and MongoDB using Mongoose)**, structured with clean separation of concerns:
+*   **Separation of Concerns**: Divided into Models, Controllers, Routes, Middleware, and Utilities.
+*   **Role-Based Access Control (RBAC)**: Supports two user groups (Admin and Seller) under a single database collection, managed dynamically via JWT roles.
+
+### Key Architectural Choices:
+
+#### 1. Unified User Collection (Admin & Seller)
+*   **Design**: Instead of having separate `Admin` and `Seller` tables/collections, we use a single `User` model with a `role` field (`admin` | `seller`).
+*   **Interview Reason**: *"Having a single collection for all users keeps credentials and authentication logic DRY (Don't Repeat Yourself). It makes JWT payload generation, login handlers, and general routing middleware much cleaner and easier to scale."*
+
+#### 2. Embedded Brand Schema (Document-Oriented Design)
+*   **Design**: The `Brand` data is nested directly as an array inside the `Product` document, rather than creating a separate collection.
+*   **Interview Reason**: *"In MongoDB, nesting related subdocuments is the idiomatic pattern for one-to-many relationships where the child data is always queried with the parent. Since brands belong exclusively to a product and are fetched together for listings and PDF views, embedding them gives us O(1) reads without expensive joins/lookups. Furthermore, document writes in MongoDB are atomic; creating or deleting a product automatically manages its brands in a single database roundtrip, eliminating the need for SQL-style transaction rollbacks."*
+
+#### 3. Secure File Upload & Storage
+*   **Design**: Brand image uploads are handled via `multer` into a local `uploads/` folder, and served statically by Express.
+*   **Interview Reason**: *"When creating a product, if a database sync error occurs midway, we've implemented active cleanup: our catch-block loops through newly uploaded files and deletes them from disk using fs.unlinkSync() to prevent orphaned file garbage. Similarly, when a product is deleted, the controller physically removes all associated brand images from the server filesystem."*
+
+#### 4. Inline PDF Streaming
+*   **Design**: PDF specification sheets are rendered on-the-fly using `pdfkit` and piped directly to the HTTP response stream.
+*   **Interview Reason**: *"Instead of wasting disk space storing generated PDF files on the server, we generate PDFs on-the-fly and pipe the stream directly to the response with `Content-Type: application/pdf`. This ensures fast, memory-efficient delivery and a great user experience."*
+
+---
+
+## 2. Directory Structure & File Map
+
+```
+prominno/
+├── uploads/             # Stores uploaded brand images
+├── src/
+│   ├── config/
+│   │   └── database.js  # MongoDB database connection helper
+│   ├── models/
+│   │   ├── index.js     # Unified model export index
+│   │   ├── User.js      # User model (Admin & Seller schema)
+│   │   └── Product.js   # Product model (with embedded Brand schema)
+│   ├── middleware/
+│   │   ├── auth.js      # JWT authentication and Role guards
+│   │   ├── upload.js    # Multer configuration for file uploads
+│   │   └── validate.js  # Clean manual input body validators
+│   ├── controllers/
+│   │   ├── authController.js   # Login logic
+│   │   ├── adminController.js  # Seller registration & lists
+│   │   └── sellerController.js # Product and PDF specs management
+│   ├── routes/
+│   │   ├── auth.js      # Auth endpoint router
+│   │   ├── admin.js     # Admin seller endpoints
+│   │   └── seller.js    # Seller product endpoints
+│   ├── utils/
+│   │   └── pdfGenerator.js     # PDFKit document generator
+│   └── server.js        # Bootstrapper, static serving & error handler
+├── .env                 # Environment variables config
+└── package.json         # Project metadata and packages configuration
+```
+
+---
+
+## 3. Detailed File Walkthrough
+
+### 1. Configuration & Server Setup
+*   **`.env`**: Configures variables: `PORT`, `JWT_SECRET`, and `MONGODB_URI` (`mongodb://127.0.0.1:27017/prominno`).
+*   **`src/config/database.js`**: Connects to the database using `mongoose.connect()`. If connection fails, it outputs the exact error message and throws it up to the server bootloader.
+*   **`src/server.js`**:
+    *   Mounts standard middlewares: `cors()`, `express.json()`, and `express.urlencoded()`.
+    *   Registers `express.static` to serve images in `uploads/` directory on route `/uploads`.
+    *   Mounts the API routers (`/api/auth`, `/api/admin`, `/api/seller`).
+    *   Implements `startServer()` which connects to MongoDB and checks if an admin exists. If not, it hashes a default password and seeds the admin account (`admin@prominno.com` / `AdminPassword123!`).
+    *   Defines a global error handling middleware to catch database and routing exceptions, returning clean, non-leaking JSON error payloads to the client.
+
+### 2. Schemas & Models
+*   **`src/models/User.js`**: Defines the user fields. The `skills` field is defined as `[String]` to store arrays natively in MongoDB.
+*   **`src/models/Product.js`**: Contains the `Product` schema. It imports and nests a child `BrandSchema` representing brand details (Name, Detail, Image name, and numeric Price).
+
+### 3. Custom Middlewares
+*   **`src/middleware/auth.js`**:
+    *   `authenticateToken`: Extracts the Bearer token from the header, verifies it using `jsonwebtoken`, and attaches the parsed payload (`{ id, email, role }`) to `req.user`. Returns `401` if missing and `403` if invalid.
+    *   `authorizeRole(role)`: Validates that `req.user.role` matches the expected value (e.g., `'admin'` or `'seller'`). Returns `403` if unauthorized.
+*   **`src/middleware/upload.js`**: Imports `multer` to handle files. It verifies that only valid image MIME types (JPEG, PNG, WEBP, GIF) are accepted and limits file sizes to 5MB.
+*   **`src/middleware/validate.js`**:
+    *   `validateLogin`: Verifies that email and password exist, checking email syntax.
+    *   `validateCreateSeller`: Validates that all fields in the registration stepper (Name, Email, Password, Mobile, Country, State, Skills array) are present and correct.
+    *   `validateAddProduct`: Ensures that product name, description, and at least one brand detail are provided, validating that each brand price is a non-negative number.
+
+### 4. Controllers
+*   **`authController.js`**: Validates the login details, queries the user by email, compares hashed passwords using `bcrypt.compare`, and returns a JWT token signed for 24 hours.
+*   **`adminController.js`**:
+    *   `createSeller`: Hashes password, checks if the email is taken, and creates a User document with `role: 'seller'`.
+    *   `listSellers`: Fetches sellers using pagination. It runs `countDocuments({ role: 'seller' })` and queries users with `.skip(offset).limit(limit).sort({ createdAt: -1 })` to return items and pagination metadata.
+*   **`sellerController.js`**:
+    *   `addProduct`: Takes the product fields, loops through the parsed `brands` array, attaches the uploaded filenames from `req.files` by index, and writes the Product document. In case of failure, it catches the error and deletes any newly saved files using `fs.unlinkSync()`.
+    *   `listProducts`: Retrieves a paginated list of products created by the logged-in seller.
+    *   `deleteProduct`: Validates product ownership, loops through brand items to physically delete image files, and calls `.deleteOne()`.
+    *   `viewProductPDF`: Fetches product details, populates the owner seller's information, sets headers, and triggers `generateProductPDF()`.
+
+### 5. PDF Utility
+*   **`src/utils/pdfGenerator.js`**: Creates a layout using `pdfkit`. It renders a header banner, seller details, a product description card, a brand list, and a grand total price bar. For brand images, it resolves the filename against `uploads/` and falls back to a neat placeholder box if the file doesn't exist.
+
+---
+
+## 4. End-to-End API Request Flows
+
+Here is exactly what happens behind the scenes for each request flow:
+
+```
+[Client Request]
+       │
+       ▼
+ [Middleware] ─── (Auth Guards & Body Validations)
+       │
+       ▼
+ [Controller] ─── (Business Logic) ─── [MongoDB / Mongoose]
+       │
+       ▼
+[Response / PDF Stream]
+```
+
+### Flow 1: Admin Login
+1.  **Request**: Client calls `POST /api/auth/login` with email and password.
+2.  **Validation**: `validateLogin` middleware ensures fields exist and email syntax is correct.
+3.  **Controller**: `authController.login` queries `User` table for email.
+4.  **Security**: Checks credentials using `bcrypt.compare`.
+5.  **Token**: If credentials are valid, it issues a JWT token containing the payload `{ id: user._id, email: user.email, role: 'admin' }`.
+6.  **Response**: Returns `200 OK` with the JWT token and the user's role/details.
+
+### Flow 2: Create Seller (Admin)
+1.  **Request**: Client calls `POST /api/admin/sellers` with the registration details and a JWT header.
+2.  **Auth Guard**: `authenticateToken` checks the token, and `authorizeRole('admin')` ensures only admins can access this route.
+3.  **Validation**: `validateCreateSeller` parses the stepper data and checks format/completeness.
+4.  **Controller**: `adminController.createSeller` queries the database to verify the email is unique.
+5.  **Save**: Hashes the password and calls `User.create` with `role: 'seller'`.
+6.  **Response**: Returns `201 Created` along with the registered seller profile (excluding password hash).
+
+### Flow 3: Add Product with Brands (Seller)
+1.  **Request**: Client calls `POST /api/seller/products` using `multipart/form-data` with images and body.
+2.  **Auth Guard**: Authenticated and authorized as `seller`.
+3.  **Multer**: `upload.array('images')` captures and writes files to `uploads/`.
+4.  **Validation**: `validateAddProduct` parses the stringified brands JSON and checks prices.
+5.  **Controller**: `sellerController.addProduct` maps the uploaded files to brand subdocuments sequentially. It calls `Product.create`.
+6.  **Fail-safe**: If DB sync fails, it catches the exception and deletes any newly saved files using `fs.unlinkSync()`.
+7.  **Response**: Returns `201 Created` with the product document.
+
+### Flow 4: View Product PDF
+1.  **Request**: Client calls `GET /api/seller/products/:id/pdf` with JWT header.
+2.  **Auth Guard**: Authenticated and authorized as `seller`.
+3.  **Controller**: `sellerController.viewProductPDF` fetches the product, populates the owner's information (`populate('seller')`), and checks ownership.
+4.  **PDF Stream**: Sets headers `Content-Type: application/pdf` and `Content-Disposition: inline`.
+5.  **Generation**: Pipes the PDF layout directly to `res`, fetching images from `uploads/` or rendering fallback boxes, concluding with `doc.end()`.
+
+---
+
+## 5. Potential Interview Questions & Answers
+
+**Q1: Why did you choose MongoDB/Mongoose over SQLite/Sequelize?**
+*   **A**: *"For this assignment, MongoDB is the ideal database because of its document-oriented model. A product with multiple brands fits perfectly into a single, nested document structure. In SQL, this requires two tables joined with foreign keys. In MongoDB, we can embed brand objects as a subdocument array inside the Product document. This makes document updates atomic, speeds up reads (since product and brand details are stored together), and simplifies deletions without needing foreign key cascading logic."*
+
+**Q2: What happens if database validation fails after files are written to disk during product addition?**
+*   **A**: *"To prevent junk accumulation on the server, the product addition logic is wrapped in a try-catch block. If database creation fails, the catch block loops through the array of uploaded files (`req.files`) and deletes them using `fs.unlinkSync()`. This ensures that we don't end up with orphaned image files on disk."*
+
+**Q3: How do you authorize route access?**
+*   **A**: *"I built two Express middlewares. The first is `authenticateToken`, which extracts and verifies the JWT from the `Authorization` header. The second is `authorizeRole`, which checks if the user's role matches the required permission for that route. For example, `authorizeRole('admin')` restricts seller creation to admins, while `authorizeRole('seller')` restricts product creation to sellers."*
+
+**Q4: How did you design the PDF generation?**
+*   **A**: *"I used PDFKit to generate PDFs on-the-fly and pipe the stream directly to the response. This approach avoids storing temporary files on the server, saving disk space. The script draws a custom layout including seller details, product cards, brand lists, and brand images. If a brand doesn't have an image, it draws a custom placeholder box."*
